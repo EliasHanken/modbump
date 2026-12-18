@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-universal
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-latest
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - name: Linux GUI libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Build (macOS app)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p dist/modbump.app/Contents/MacOS
+          lipo -create -output dist/modbump.app/Contents/MacOS/modbump \
+            target/aarch64-apple-darwin/release/modbump target/x86_64-apple-darwin/release/modbump
+          sed "s/__VERSION__/${GITHUB_REF_NAME#v}/" packaging/macos/Info.plist > dist/modbump.app/Contents/Info.plist
+          cd dist && ditto -c -k --keepParent modbump.app ../modbump-${{ matrix.name }}.zip
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          7z a modbump-${{ matrix.name }}.zip ./target/release/modbump.exe
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          tar -czf modbump-${{ matrix.name }}.tar.gz -C target/release modbump
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: modbump-${{ matrix.name }}.*
+          generate_release_notes: true
