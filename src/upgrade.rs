@@ -242,6 +242,11 @@ pub fn upgrade(
             report.mods.push(ModOutcome { name, old_file, new_file: None, disabled, status: ModStatus::Failed("no file".into()) });
             continue;
         };
+        if !is_safe_jar_name(&file.filename) || !file.url.starts_with("https://") {
+            let status = ModStatus::Failed(format!("refusing unsafe download {:?}", file.filename));
+            report.mods.push(ModOutcome { name, old_file, new_file: None, disabled, status });
+            continue;
+        }
         let out_name = if disabled { format!("{}.disabled", file.filename) } else { file.filename.clone() };
         let mut outcome = ModOutcome { name: name.clone(), old_file, new_file: Some(out_name.clone()), disabled, status };
         if !opts.dry_run {
@@ -289,6 +294,15 @@ pub fn upgrade(
 
     report.mods.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(report)
+}
+
+/// A plain file name (no folders, no `..`) ending in .jar, safe to join onto mods/.
+fn is_safe_jar_name(name: &str) -> bool {
+    let p = Path::new(name);
+    p.file_name().is_some_and(|f| f == name)
+        && !name.contains(['/', '\\', ':'])
+        && !name.starts_with('.')
+        && name.to_ascii_lowercase().ends_with(".jar")
 }
 
 /// Which option a top-level instance entry belongs to; None = never copy.
@@ -348,6 +362,14 @@ mod tests {
         assert_eq!(nearby_version("26.4.1").as_deref(), Some("26.4"));
         assert_eq!(nearby_version("1.21.4").as_deref(), Some("1.21"));
         assert_eq!(nearby_version("26.4"), None);
+    }
+
+    #[test]
+    fn jar_names() {
+        assert!(is_safe_jar_name("sodium-fabric-0.9.4+mc26.4.jar"));
+        for bad in ["../evil.jar", "a/b.jar", "a\\b.jar", "/abs.jar", "C:x.jar", "..", ".hidden.jar", "readme.txt"] {
+            assert!(!is_safe_jar_name(bad), "{bad}");
+        }
     }
 
     #[test]
