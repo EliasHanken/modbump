@@ -54,6 +54,8 @@ pub struct ModOutcome {
     pub new_file: Option<String>,
     pub disabled: bool,
     pub status: ModStatus,
+    /// Modrinth project icon, when known.
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -147,6 +149,7 @@ pub fn upgrade(
                 new_file: None,
                 disabled: m.disabled,
                 status: ModStatus::NotOnModrinth,
+                icon_url: None,
             });
             continue;
         };
@@ -159,6 +162,7 @@ pub fn upgrade(
                 new_file: None,
                 disabled: m.disabled,
                 status: ModStatus::AlreadyThere,
+                icon_url: None,
             });
             continue;
         }
@@ -178,6 +182,7 @@ pub fn upgrade(
                     new_file: None,
                     disabled: m.disabled,
                     status: ModStatus::NotUpdatedYet,
+                    icon_url: None,
                 });
             }
         }
@@ -212,6 +217,7 @@ pub fn upgrade(
                         new_file: None,
                         disabled: false,
                         status: ModStatus::NotUpdatedYet,
+                        icon_url: None,
                     });
                 }
             }
@@ -223,12 +229,15 @@ pub fn upgrade(
     ids.extend(pending_names.iter().map(|(_, p)| p.clone()));
     ids.sort();
     ids.dedup();
-    let titles: HashMap<String, String> =
-        client.projects(&ids)?.into_iter().map(|p| (p.id, p.title)).collect();
+    let projects = client.projects(&ids)?;
+    let titles: HashMap<String, String> = projects.iter().map(|p| (p.id.clone(), p.title.clone())).collect();
+    let icons: HashMap<String, String> =
+        projects.into_iter().filter_map(|p| Some((p.id, p.icon_url?))).collect();
     for (i, pid) in &pending_names {
         if let Some(t) = titles.get(pid) {
             report.mods[*i].name = t.clone();
         }
+        report.mods[*i].icon_url = icons.get(pid).cloned();
     }
 
     // Download.
@@ -239,16 +248,17 @@ pub fn upgrade(
     for (v, status, old_file, disabled) in to_install {
         let name = titles.get(&v.project_id).cloned().unwrap_or_else(|| v.project_id.clone());
         let Some(file) = v.primary_file().cloned() else {
-            report.mods.push(ModOutcome { name, old_file, new_file: None, disabled, status: ModStatus::Failed("no file".into()) });
+            report.mods.push(ModOutcome { name, old_file, new_file: None, disabled, status: ModStatus::Failed("no file".into()), icon_url: None });
             continue;
         };
         if !is_safe_jar_name(&file.filename) || !file.url.starts_with("https://") {
             let status = ModStatus::Failed(format!("refusing unsafe download {:?}", file.filename));
-            report.mods.push(ModOutcome { name, old_file, new_file: None, disabled, status });
+            report.mods.push(ModOutcome { name, old_file, new_file: None, disabled, status, icon_url: None });
             continue;
         }
         let out_name = if disabled { format!("{}.disabled", file.filename) } else { file.filename.clone() };
-        let mut outcome = ModOutcome { name: name.clone(), old_file, new_file: Some(out_name.clone()), disabled, status };
+        let icon_url = icons.get(&v.project_id).cloned();
+        let mut outcome = ModOutcome { name: name.clone(), old_file, new_file: Some(out_name.clone()), disabled, status, icon_url };
         if !opts.dry_run {
             log(&format!("Downloading {name} {}…", v.version_number));
             let dest = mods_dir.join(&out_name);
@@ -269,9 +279,9 @@ pub fn upgrade(
     }
 
     // Settings, worlds, packs, maps.
-    let overwrite = target.played_count == 0;
+    let overwrite = !target.played;
     let mut copied: HashMap<&'static str, CopyOutcome> = HashMap::new();
-    for entry in fs::read_dir(&source.dir)? {
+    for entry in fs::read_dir(&source.game_dir)? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(category) = categorize(&name) else { continue };
@@ -286,7 +296,7 @@ pub fn upgrade(
         }
         log(&format!("Copying {name}…"));
         let c = copied.entry(category).or_insert_with(|| CopyOutcome { category, ..Default::default() });
-        copy_tree(&path, &target.dir.join(&name), overwrite, opts.dry_run, c)?;
+        copy_tree(&path, &target.game_dir.join(&name), overwrite, opts.dry_run, c)?;
     }
     let mut copied: Vec<CopyOutcome> = copied.into_values().collect();
     copied.sort_by_key(|c| ["settings", "worlds", "packs", "maps"].iter().position(|x| *x == c.category));
@@ -312,11 +322,14 @@ fn categorize(name: &str) -> Option<&'static str> {
         "mods", "logs", "crash-reports", "minecraftinstance.json", "downloads", ".ds_store",
         "debug-profile.json", ".fabric", ".quilt", ".mixin.out", "natives", ".cache", "versions", "libraries",
     ];
-    if SKIP.contains(&lower.as_str()) || lower.starts_with("hs_err_pid") || lower.ends_with(".log") {
+    // Top-level jars are server/launcher jars for the old version, not mods.
+    let junk = lower.starts_with("hs_err_pid") || lower.ends_with(".log") || lower.ends_with(".jar");
+    if SKIP.contains(&lower.as_str()) || junk {
         return None;
     }
     Some(match lower.as_str() {
-        "saves" => "worlds",
+        // saves/ on clients; world*/ on servers
+        "saves" | "world" | "world_nether" | "world_the_end" => "worlds",
         "resourcepacks" | "shaderpacks" => "packs",
         _ if lower.starts_with("xaero") || lower == "journeymap" || lower == "voxelmap" => "maps",
         _ => "settings",
@@ -375,6 +388,9 @@ mod tests {
     #[test]
     fn categories() {
         assert_eq!(categorize("saves"), Some("worlds"));
+        assert_eq!(categorize("world_nether"), Some("worlds"));
+        assert_eq!(categorize("fabric-server-launch.jar"), None);
+        assert_eq!(categorize("server.properties"), Some("settings"));
         assert_eq!(categorize("shaderpacks"), Some("packs"));
         assert_eq!(categorize("XaeroWaypoints_BACKUP240807"), Some("maps"));
         assert_eq!(categorize("options.txt"), Some("settings"));

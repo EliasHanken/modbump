@@ -1,26 +1,32 @@
+mod curseforge;
 mod gui;
 mod instance;
 mod modrinth;
+mod prism;
+mod settings;
+mod theme;
 mod upgrade;
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
 
-use instance::{Instance, count_mods, default_instances_dir, list_instances};
+use instance::{Instance, Loader, count_mods, discover, display_path};
 use modrinth::Client;
 use upgrade::{ModStatus, Options, Report};
 
-/// Move a CurseForge Minecraft instance to a new Minecraft version: newest mods from Modrinth,
-/// with your configs, settings, worlds, packs and maps copied over.
+/// Move a modded Minecraft instance to a new Minecraft version: newest mods from Modrinth, with
+/// your configs, settings, worlds, packs and maps copied over. Works with CurseForge, Prism
+/// Launcher / MultiMC, and any plain .minecraft or server folder.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// CurseForge Instances folder (found automatically if omitted)
-    #[arg(long, global = true)]
-    instances_dir: Option<PathBuf>,
+    /// Extra folder to look in: an instance / .minecraft / server folder, or a folder of instances.
+    /// Repeatable. CurseForge and Prism are found automatically.
+    #[arg(long = "dir", visible_alias = "instances-dir", global = true)]
+    dirs: Vec<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -29,18 +35,24 @@ struct Cli {
 enum Command {
     /// Open the window (same as running with no command)
     Gui,
-    /// List your CurseForge instances
+    /// List the instances modbump can find
     List,
     /// Upgrade an instance to a newer Minecraft version
     Upgrade {
-        /// Name of the instance to upgrade from, e.g. "Survival 26.3"
+        /// Instance name (e.g. "Survival 26.3") or a path to any instance / .minecraft / server folder
         instance: String,
         /// Minecraft version to move to (default: newest release)
         #[arg(long)]
         to: Option<String>,
-        /// Fill this existing instance instead of finding or creating one
+        /// Fill this existing instance or folder instead of finding or creating one (name or path)
         #[arg(long)]
         target: Option<String>,
+        /// For plain folders: the Minecraft version it's on now (normally detected from the mods)
+        #[arg(long)]
+        from_version: Option<String>,
+        /// For plain folders: the mod loader (normally detected from the mods)
+        #[arg(long, value_enum)]
+        loader: Option<LoaderArg>,
         /// Only show what would happen
         #[arg(long)]
         dry_run: bool,
@@ -50,7 +62,7 @@ enum Command {
         /// Don't copy config/, options.txt, servers.dat etc.
         #[arg(long)]
         no_settings: bool,
-        /// Don't copy worlds (saves/)
+        /// Don't copy worlds (saves/, or world/ on servers)
         #[arg(long)]
         no_worlds: bool,
         /// Don't copy resource packs and shader packs
@@ -60,6 +72,25 @@ enum Command {
         #[arg(long)]
         no_maps: bool,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LoaderArg {
+    Fabric,
+    Quilt,
+    Forge,
+    Neoforge,
+}
+
+impl From<LoaderArg> for Loader {
+    fn from(l: LoaderArg) -> Self {
+        match l {
+            LoaderArg::Fabric => Loader::Fabric,
+            LoaderArg::Quilt => Loader::Quilt,
+            LoaderArg::Forge => Loader::Forge,
+            LoaderArg::Neoforge => Loader::NeoForge,
+        }
+    }
 }
 
 fn main() {
@@ -74,28 +105,55 @@ fn run() -> Result<()> {
     let command = match cli.command {
         None | Some(Command::Gui) => {
             hide_console_if_double_clicked();
-            return gui::run(cli.instances_dir);
+            return gui::run(cli.dirs);
         }
         Some(c) => c,
     };
-    let dir = match cli.instances_dir {
-        Some(d) => d,
-        None => default_instances_dir()
-            .context("couldn't find your CurseForge Instances folder; pass --instances-dir")?,
-    };
-    let instances = list_instances(&dir)?;
+    let mut extra = cli.dirs.clone();
+    extra.extend(settings::Settings::load().folders);
+    let groups = discover(&extra);
+    let mut instances: Vec<Instance> = groups.iter().flat_map(|g| g.instances.clone()).collect();
 
     match command {
         Command::Gui => unreachable!(),
         Command::List => {
-            for i in &instances {
-                let mods = count_mods(i);
-                println!("{:<30} {:<10} {:<9} {mods} mods", i.name, i.game_version, i.loader.to_string());
+            if groups.is_empty() {
+                println!("No instances found. Point modbump at a folder with --dir <PATH>.");
+            }
+            for g in &groups {
+                println!("{}", g.label);
+                for i in &g.instances {
+                    let version = if i.is_detected() { i.summary() } else { "(detected on upgrade)".into() };
+                    println!("  {:<30} {:<22} {} mods", i.name, version, count_mods(i));
+                }
             }
         }
-        Command::Upgrade { instance, to, target, dry_run, yes, no_settings, no_worlds, no_packs, no_maps } => {
+        Command::Upgrade {
+            instance,
+            to,
+            target,
+            from_version,
+            loader,
+            dry_run,
+            yes,
+            no_settings,
+            no_worlds,
+            no_packs,
+            no_maps,
+        } => {
             let client = Client::new();
-            let source = find(&instances, &instance)?;
+            let mut source = find(&mut instances, &instance)?;
+            if let Some(v) = from_version {
+                source.game_version = v;
+            }
+            if let Some(l) = loader {
+                source.loader = l.into();
+            }
+            if !source.is_detected() {
+                println!("Detecting \"{}\" from its mods…", source.name);
+                instance::detect(&client, &mut source)
+                    .context("pass --from-version and --loader to say what it is")?;
+            }
             let mc = match to {
                 Some(v) => v,
                 None => instance::latest_minecraft_release(&client)?,
@@ -109,19 +167,16 @@ fn run() -> Result<()> {
             };
 
             let explicit = match &target {
-                Some(t) => Some(find(&instances, t)?),
+                Some(t) => Some(find_target(&mut instances, t, &source, &mc)?),
                 None => None,
             };
-            let plan = instance::plan_target(&instances, source, &mc, explicit)?;
+            let plan = instance::plan_target(&instances, &source, &mc, explicit.as_ref())?;
 
-            println!("From: {} ({} {})", source.name, source.loader, source.game_version);
-            match &plan.existing {
-                Some(t) => println!("To:   {} ({} {}), existing instance", t.name, t.loader, t.game_version),
-                None => println!("To:   {} ({} {}), will be created", plan.new_name, source.loader, mc),
-            }
+            println!("From: {} ({}, {})", source.name, source.kind.label(), source.summary());
+            println!("To:   {} ({} {})", plan.describe(), source.loader, mc);
             println!();
 
-            let preview = upgrade::upgrade(&client, source, &plan.instance, opts, &mut |_| {})?;
+            let preview = upgrade::upgrade(&client, &source, &plan.instance, opts, &mut |_| {})?;
             print_report(&preview, true);
             if dry_run {
                 return Ok(());
@@ -134,35 +189,78 @@ fn run() -> Result<()> {
             if plan.will_create() {
                 println!("Creating {}…", plan.new_name);
             }
-            let target_instance = plan.ensure(&client, source)?;
+            let target_instance = plan.ensure(&client, &source)?;
             let report = upgrade::upgrade(
                 &client,
-                source,
+                &source,
                 &target_instance,
                 Options { dry_run: false, ..opts },
                 &mut |msg| println!("  {msg}"),
             )?;
             println!();
             print_report(&report, false);
-            println!(
-                "Done. {} is ready. If CurseForge was open, restart it to see changes.",
-                target_instance.name
-            );
+            println!("Done. \"{}\" is ready at {}.", target_instance.name, display_path(&target_instance.dir));
+            if target_instance.kind != instance::Kind::Folder {
+                println!("If {} is open, restart it to see the new instance.", target_instance.kind.label());
+            }
         }
     }
     Ok(())
 }
 
-fn find<'a>(instances: &'a [Instance], name: &str) -> Result<&'a Instance> {
-    instances
-        .iter()
-        .find(|i| i.name == name)
-        .or_else(|| instances.iter().find(|i| i.name.eq_ignore_ascii_case(name)))
-        .or_else(|| instances.iter().find(|i| i.dir.file_name().is_some_and(|f| f.to_string_lossy() == name)))
-        .with_context(|| {
+/// An instance by name, or any folder by path (also loading its neighbours, so targets can be found).
+fn find(instances: &mut Vec<Instance>, name_or_path: &str) -> Result<Instance> {
+    let path = Path::new(name_or_path);
+    if path.is_dir() {
+        let path = path.canonicalize()?;
+        if let Some(parent) = path.parent() {
+            for i in instance::list_dir(parent) {
+                if !instances.iter().any(|x| x.dir == i.dir) {
+                    instances.push(i);
+                }
+            }
+        }
+        return match instances.iter().find(|i| i.dir == path) {
+            Some(i) => Ok(i.clone()),
+            None => Instance::load(&path),
+        };
+    }
+    let exact: Vec<&Instance> = instances.iter().filter(|i| i.name == name_or_path).collect();
+    let matches = if exact.is_empty() {
+        instances.iter().filter(|i| i.name.eq_ignore_ascii_case(name_or_path)).collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => {
             let names: Vec<_> = instances.iter().map(|i| format!("\"{}\"", i.name)).collect();
-            format!("no instance called \"{name}\". You have: {}", names.join(", "))
-        })
+            bail!(
+                "no instance called \"{name_or_path}\". Found: {}. You can also pass a folder path.",
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            )
+        }
+        many => {
+            let places: Vec<_> = many.iter().map(|i| format!("{} ({})", i.kind.label(), display_path(&i.dir))).collect();
+            bail!("\"{name_or_path}\" exists in several places: {}. Pass the folder path instead.", places.join(", "))
+        }
+    }
+}
+
+/// --target: an instance by name, or a folder path (which doesn't have to exist yet).
+fn find_target(instances: &mut Vec<Instance>, t: &str, source: &Instance, mc: &str) -> Result<Instance> {
+    let looks_like_path = t.contains(std::path::MAIN_SEPARATOR) || t.contains('/') || Path::new(t).is_dir();
+    let mut target = if looks_like_path {
+        let p = PathBuf::from(t);
+        if p.is_dir() { Instance::load(&p)? } else { Instance::folder(&p) }
+    } else {
+        find(instances, t)?
+    };
+    if target.kind == instance::Kind::Folder {
+        target.game_version = mc.to_owned();
+        target.loader = source.loader;
+    }
+    Ok(target)
 }
 
 fn print_report(r: &Report, preview: bool) {

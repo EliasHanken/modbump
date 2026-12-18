@@ -1,35 +1,27 @@
-//! Reading and creating CurseForge instances (folders with a minecraftinstance.json).
+//! Instances from any launcher: CurseForge, Prism Launcher / MultiMC, or a plain folder.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::modrinth::Client;
+use crate::modrinth::{Client, sha1_hex};
+use crate::{curseforge, prism};
 
-pub const INSTANCE_FILE: &str = "minecraftinstance.json";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Loader {
     Fabric,
     Quilt,
     Forge,
     NeoForge,
     Vanilla,
+    /// A plain folder we haven't looked at yet.
+    Unknown,
 }
 
 impl Loader {
-    fn from_cf_name(name: &str) -> Self {
-        match name.split('-').next().unwrap_or("").to_ascii_lowercase().as_str() {
-            "fabric" => Loader::Fabric,
-            "quilt" => Loader::Quilt,
-            "forge" => Loader::Forge,
-            "neoforge" => Loader::NeoForge,
-            _ => Loader::Vanilla,
-        }
-    }
-
     /// Loader id as Modrinth spells it.
     pub fn modrinth(self) -> &'static str {
         match self {
@@ -37,94 +29,245 @@ impl Loader {
             Loader::Quilt => "quilt",
             Loader::Forge => "forge",
             Loader::NeoForge => "neoforge",
-            Loader::Vanilla => "minecraft",
+            Loader::Vanilla | Loader::Unknown => "minecraft",
         }
     }
 
-    /// Whether modbump can create a new CurseForge instance for this loader by itself.
-    pub fn can_create(self) -> bool {
-        matches!(self, Loader::Fabric)
+    pub fn from_modrinth(s: &str) -> Option<Self> {
+        Some(match s {
+            "fabric" => Loader::Fabric,
+            "quilt" => Loader::Quilt,
+            "forge" => Loader::Forge,
+            "neoforge" => Loader::NeoForge,
+            _ => return None,
+        })
     }
 }
 
 impl std::fmt::Display for Loader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
+        f.write_str(match self {
             Loader::Fabric => "Fabric",
             Loader::Quilt => "Quilt",
             Loader::Forge => "Forge",
             Loader::NeoForge => "NeoForge",
             Loader::Vanilla => "Vanilla",
-        };
-        f.write_str(s)
+            Loader::Unknown => "Unknown loader",
+        })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    CurseForge,
+    Prism,
+    Folder,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::CurseForge => "CurseForge",
+            Kind::Prism => "Prism Launcher",
+            Kind::Folder => "Folder",
+        }
+    }
+}
+
+/// Launcher-specific data kept around so a new instance can be modelled on this one.
+#[derive(Debug, Clone)]
+pub enum Meta {
+    CurseForge(Value),
+    Prism { cfg: String },
+    None,
 }
 
 #[derive(Debug, Clone)]
 pub struct Instance {
+    pub kind: Kind,
+    /// The instance folder as the launcher shows it.
     pub dir: PathBuf,
+    /// Where mods/, config/, saves/ live (the same as `dir` except for Prism's minecraft/ subfolder).
+    pub game_dir: PathBuf,
     pub name: String,
+    /// Empty for a plain folder until `detect` has run.
     pub game_version: String,
     pub loader: Loader,
-    pub played_count: u64,
-    raw: Value,
+    /// Has this instance been launched? If not, copied settings may overwrite its defaults.
+    pub played: bool,
+    pub meta: Meta,
 }
 
 impl Instance {
+    /// Load whatever kind of instance lives in `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join(INSTANCE_FILE);
-        let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let raw: Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        let name = raw["name"].as_str().map(str::to_owned).unwrap_or_else(|| {
-            dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
-        });
-        let game_version = raw["gameVersion"].as_str().unwrap_or_default().to_owned();
-        let loader = raw["baseModLoader"]["name"]
-            .as_str()
-            .map(Loader::from_cf_name)
-            .unwrap_or(Loader::Vanilla);
-        let played_count = raw["playedCount"].as_u64().unwrap_or(0);
-        Ok(Self { dir: dir.to_owned(), name, game_version, loader, played_count, raw })
+        if dir.join(curseforge::INSTANCE_FILE).is_file() {
+            curseforge::load(dir)
+        } else if dir.join(prism::INSTANCE_CFG).is_file() {
+            prism::load(dir)
+        } else {
+            Ok(Self::folder(dir))
+        }
     }
 
-    /// An instance that doesn't exist yet (for previews).
-    pub fn planned(dir: PathBuf, name: &str, game_version: &str, loader: Loader) -> Self {
-        Self { dir, name: name.to_owned(), game_version: game_version.to_owned(), loader, played_count: 0, raw: Value::Null }
+    /// Any folder laid out like .minecraft (or a server): mods/, config/, saves/...
+    pub fn folder(dir: &Path) -> Self {
+        let played = dir.join("options.txt").exists()
+            || dir.join("server.properties").exists()
+            || fs::read_dir(dir.join("saves")).is_ok_and(|mut d| d.next().is_some());
+        Self {
+            kind: Kind::Folder,
+            dir: dir.to_owned(),
+            game_dir: dir.to_owned(),
+            name: dir_name(dir),
+            game_version: String::new(),
+            loader: Loader::Unknown,
+            played,
+            meta: Meta::None,
+        }
     }
 
     pub fn mods_dir(&self) -> PathBuf {
-        self.dir.join("mods")
+        self.game_dir.join("mods")
+    }
+
+    pub fn is_detected(&self) -> bool {
+        !self.game_version.is_empty() && self.loader != Loader::Unknown
+    }
+
+    /// "Fabric 26.3", or a hint for folders we haven't looked into yet.
+    pub fn summary(&self) -> String {
+        if self.is_detected() {
+            format!("{} {}", self.loader, self.game_version)
+        } else {
+            "version not detected yet".into()
+        }
     }
 }
 
-/// Where CurseForge keeps instances by default on this OS.
-pub fn default_instances_dir() -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = if cfg!(target_os = "macos") {
-        vec![dirs::document_dir()?.join("curseforge/minecraft/Instances")]
-    } else {
-        let home = dirs::home_dir()?;
-        let mut v = vec![home.join("curseforge/minecraft/Instances")];
-        if let Some(docs) = dirs::document_dir() {
-            v.push(docs.join("curseforge/minecraft/Instances"));
-        }
-        v
-    };
-    candidates.into_iter().find(|p| p.is_dir())
+/// Does this folder look like an instance or a .minecraft / server folder?
+pub fn looks_like_instance(dir: &Path) -> bool {
+    [curseforge::INSTANCE_FILE, prism::INSTANCE_CFG, "mods", "options.txt", "server.properties"]
+        .iter()
+        .any(|f| dir.join(f).exists())
 }
 
-pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(instances_dir).with_context(|| format!("reading {}", instances_dir.display()))? {
-        let dir = entry?.path();
-        if dir.join(INSTANCE_FILE).is_file() {
-            match Instance::load(&dir) {
-                Ok(i) => out.push(i),
-                Err(e) => eprintln!("skipping {}: {e:#}", dir.display()),
+/// A group of instances shown together: one launcher's folder, or folders the user added.
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub label: String,
+    pub instances: Vec<Instance>,
+}
+
+/// Every instance modbump can find: CurseForge and Prism in their usual places, plus `extra`
+/// folders (each either an instance itself or a folder full of them).
+/// Set MODBUMP_NO_AUTODETECT=1 to skip the usual CurseForge / Prism locations.
+pub fn discover(extra: &[PathBuf]) -> Vec<Group> {
+    let mut groups = Vec::new();
+    if std::env::var_os("MODBUMP_NO_AUTODETECT").is_none() {
+        for dir in curseforge::default_dirs() {
+            groups.push(Group { label: Kind::CurseForge.label().into(), instances: list_dir(&dir) });
+        }
+        for dir in prism::default_dirs() {
+            groups.push(Group { label: Kind::Prism.label().into(), instances: list_dir(&dir) });
+        }
+    }
+    let mut singles = Vec::new();
+    for path in extra {
+        if !path.is_dir() {
+            continue;
+        }
+        if looks_like_instance(path) {
+            if let Ok(i) = Instance::load(path) {
+                singles.push(i);
             }
+        } else {
+            let instances = list_dir(path);
+            // A folder of one launcher's instances is labelled with that launcher.
+            let label = match instances.first().map(|i| i.kind) {
+                Some(k) if k != Kind::Folder && instances.iter().all(|i| i.kind == k) => k.label().to_owned(),
+                _ => display_path(path),
+            };
+            groups.push(Group { label, instances });
+        }
+    }
+    if !singles.is_empty() {
+        groups.push(Group { label: "Folders".into(), instances: singles });
+    }
+    groups.retain(|g| !g.instances.is_empty());
+    groups
+}
+
+/// Every instance directly inside `root`.
+pub fn list_dir(root: &Path) -> Vec<Instance> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else { return out };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !dir.is_dir() || name.starts_with('.') || name.starts_with('_') || !looks_like_instance(&dir) {
+            continue;
+        }
+        match Instance::load(&dir) {
+            Ok(i) => out.push(i),
+            Err(e) => eprintln!("skipping {}: {e:#}", dir.display()),
         }
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(out)
+    out
+}
+
+/// Work out a plain folder's Minecraft version and loader from its mods, via Modrinth.
+pub fn detect(client: &Client, inst: &mut Instance) -> Result<()> {
+    if inst.is_detected() {
+        return Ok(());
+    }
+    let mut hashes = Vec::new();
+    if let Ok(entries) = fs::read_dir(inst.mods_dir()) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.ends_with(".jar") {
+                if let Ok(bytes) = fs::read(e.path()) {
+                    hashes.push(sha1_hex(&bytes));
+                }
+            }
+        }
+    }
+    let versions = client.identify(&hashes)?;
+    if versions.is_empty() {
+        bail!(
+            "couldn't tell which Minecraft version \"{}\" is for: none of its mods are on Modrinth",
+            inst.name
+        );
+    }
+    let mut loaders: HashMap<Loader, usize> = HashMap::new();
+    let mut games: HashMap<&str, usize> = HashMap::new();
+    for v in versions.values() {
+        for l in v.loaders.iter().filter_map(|l| Loader::from_modrinth(l)) {
+            *loaders.entry(l).or_default() += 1;
+        }
+        for g in &v.game_versions {
+            *games.entry(g.as_str()).or_default() += 1;
+        }
+    }
+    let loader = loaders
+        .into_iter()
+        .max_by_key(|(l, n)| (*n, *l == Loader::Fabric))
+        .map(|(l, _)| l)
+        .context("couldn't tell the mod loader")?;
+    let game = games
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| version_key(a.0).cmp(&version_key(b.0))))
+        .map(|(g, _)| g.to_owned())
+        .context("couldn't tell the Minecraft version")?;
+    inst.loader = loader;
+    inst.game_version = game;
+    Ok(())
+}
+
+/// "26.4.1" -> [26, 4, 1] for ordering; anything unparsable sorts low.
+fn version_key(v: &str) -> Vec<u32> {
+    v.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
 }
 
 /// Name for the upgraded instance: "Survival 26.3" -> "Survival 26.4.1", otherwise "<name> <version>".
@@ -145,83 +288,6 @@ pub fn latest_minecraft_release(client: &Client) -> Result<String> {
         .context("Mojang's version list has no latest release")
 }
 
-/// Create a new CurseForge instance next to `template`, for `game_version`, with the newest
-/// stable loader. Only Fabric is supported: its install profile is published by Fabric and is
-/// what CurseForge stores.
-pub fn create_instance(client: &Client, template: &Instance, name: &str, game_version: &str) -> Result<Instance> {
-    if !template.loader.can_create() {
-        bail!(
-            "modbump can't create {} instances yet. Create an empty {} {} instance named \"{}\" in CurseForge, then run modbump again and it will fill that one.",
-            template.loader, template.loader, game_version, name
-        );
-    }
-    let instances_dir = template.dir.parent().context("instance has no parent folder")?;
-    let dir = instances_dir.join(folder_name(name));
-    if dir.exists() {
-        bail!("{} already exists", dir.display());
-    }
-
-    let loaders = client.get_json(&format!("https://meta.fabricmc.net/v2/versions/loader/{game_version}"))?;
-    let loader_version = loaders
-        .as_array()
-        .and_then(|a| a.iter().find(|l| l["loader"]["stable"].as_bool() == Some(true)).or(a.first()))
-        .and_then(|l| l["loader"]["version"].as_str())
-        .with_context(|| format!("Fabric has no loader for Minecraft {game_version} yet"))?
-        .to_owned();
-    let profile = client.get_text(&format!(
-        "https://meta.fabricmc.net/v2/versions/loader/{game_version}/{loader_version}/profile/json"
-    ))?;
-    // Make sure it's valid JSON before we hand it to CurseForge.
-    let _: Value = serde_json::from_str(&profile).context("Fabric returned a bad install profile")?;
-
-    let mut raw = template.raw.clone();
-    let mut install_path = dir.to_string_lossy().into_owned();
-    install_path.push(std::path::MAIN_SEPARATOR);
-    let set = |raw: &mut Value, k: &str, v: Value| raw[k] = v;
-    set(&mut raw, "name", json!(name));
-    set(&mut raw, "installPath", json!(install_path));
-    set(&mut raw, "gameVersion", json!(game_version));
-    set(&mut raw, "guid", json!(uuid::Uuid::new_v4().to_string()));
-    set(&mut raw, "installDate", json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
-    set(&mut raw, "installedAddons", json!([]));
-    set(&mut raw, "cachedScans", json!([]));
-    set(&mut raw, "installedModpack", Value::Null);
-    set(&mut raw, "manifest", Value::Null);
-    set(&mut raw, "modpackOverrides", json!([]));
-    set(&mut raw, "projectID", json!(0));
-    set(&mut raw, "fileID", json!(0));
-    set(&mut raw, "playedCount", json!(0));
-    set(&mut raw, "timePlayed", json!(0));
-    set(&mut raw, "lastPlayed", json!("0001-01-01T00:00:00"));
-    set(&mut raw, "wasNameManuallyChanged", json!(false));
-    let jar = format!("fabric-loader-{loader_version}.jar");
-    raw["baseModLoader"] = json!({
-        "forgeVersion": loader_version,
-        "name": format!("fabric-{loader_version}-{game_version}"),
-        "type": 4,
-        "downloadUrl": format!("https://fabricmc.forgecdn.net/net/fabricmc/fabric-loader/{loader_version}/{jar}"),
-        "filename": jar,
-        "installMethod": 4,
-        "latest": true,
-        "recommended": true,
-        "versionJson": profile,
-        "librariesInstallLocation": format!("{{0}}libraries/net/fabricmc/fabric-loader/{loader_version}"),
-        "minecraftVersion": game_version,
-    });
-
-    fs::create_dir_all(dir.join("mods"))?;
-    fs::write(dir.join(INSTANCE_FILE), serde_json::to_string_pretty(&raw)?)?;
-    Instance::load(&dir)
-}
-
-pub fn folder_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
 /// Where an upgrade will go: an existing instance, or a new one modbump will create.
 #[derive(Debug, Clone)]
 pub struct TargetPlan {
@@ -236,11 +302,32 @@ impl TargetPlan {
         self.existing.is_none()
     }
 
+    /// Human description of where the upgrade goes.
+    pub fn describe(&self) -> String {
+        let i = &self.instance;
+        match (&self.existing, i.kind) {
+            (Some(_), Kind::Folder) if !i.dir.exists() => format!("a new folder \"{}\"", display_path(&i.dir)),
+            (Some(_), Kind::Folder) => format!("the existing folder \"{}\"", i.name),
+            (Some(_), _) => format!("your existing {} instance \"{}\"", i.kind.label(), i.name),
+            (None, Kind::Folder) => format!("a new folder \"{}\" next to the old one", self.new_name),
+            (None, k) => format!("a new {} instance \"{}\" (modbump creates it)", k.label(), self.new_name),
+        }
+    }
+
     /// The real target: the existing instance, or a freshly created one.
     pub fn ensure(&self, client: &Client, source: &Instance) -> Result<Instance> {
-        match &self.existing {
-            Some(i) => Ok(i.clone()),
-            None => create_instance(client, source, &self.new_name, &self.instance.game_version),
+        if let Some(i) = &self.existing {
+            return Ok(i.clone());
+        }
+        let mc = &self.instance.game_version;
+        match source.kind {
+            Kind::CurseForge => curseforge::create(client, source, &self.new_name, mc),
+            Kind::Prism => prism::create(client, source, &self.new_name, mc),
+            Kind::Folder => {
+                fs::create_dir_all(&self.instance.dir)
+                    .with_context(|| format!("creating {}", self.instance.dir.display()))?;
+                Ok(self.instance.clone())
+            }
         }
     }
 }
@@ -251,29 +338,57 @@ pub fn plan_target(
     game_version: &str,
     explicit: Option<&Instance>,
 ) -> Result<TargetPlan> {
+    if !source.is_detected() {
+        bail!("modbump doesn't know which Minecraft version \"{}\" is for yet", source.name);
+    }
+    if game_version.is_empty() {
+        bail!("pick a Minecraft version to upgrade to");
+    }
     let new_name = upgraded_name(source, game_version);
+    let parent = source.dir.parent().context("instance has no parent folder")?;
+    let new_dir = parent.join(folder_name(&new_name));
+
     let existing = match explicit {
         Some(i) => Some(i.clone()),
         None => {
             if game_version == source.game_version {
-                bail!("{} is already on Minecraft {game_version}", source.name);
+                bail!("\"{}\" is already on Minecraft {game_version}", source.name);
             }
-            let mut matches: Vec<&Instance> = instances
-                .iter()
-                .filter(|i| i.dir != source.dir && i.game_version == game_version && i.loader == source.loader)
-                .collect();
-            matches.sort_by_key(|i| i.name != new_name);
-            matches.first().map(|i| (*i).clone())
+            match source.kind {
+                Kind::Folder => new_dir.is_dir().then(|| Instance::folder(&new_dir)),
+                kind => {
+                    let mut matches: Vec<&Instance> = instances
+                        .iter()
+                        .filter(|i| {
+                            i.kind == kind
+                                && i.dir != source.dir
+                                && i.dir.parent() == Some(parent)
+                                && i.game_version == game_version
+                                && i.loader == source.loader
+                        })
+                        .collect();
+                    matches.sort_by_key(|i| i.name != new_name);
+                    matches.first().map(|i| (*i).clone())
+                }
+            }
         }
     };
+    let existing = existing.map(|mut e| {
+        // A plain folder target takes on the version we're moving to.
+        if e.kind == Kind::Folder {
+            e.game_version = game_version.to_owned();
+            e.loader = source.loader;
+        }
+        e
+    });
     if let Some(e) = &existing {
         if e.dir == source.dir {
             bail!("can't upgrade an instance into itself");
         }
     }
-    if existing.is_none() && !source.loader.can_create() {
+    if existing.is_none() && source.kind == Kind::CurseForge && !curseforge::can_create(source.loader) {
         bail!(
-            "modbump can't create {} instances yet. In CurseForge, create an empty {} {game_version} instance (name it \"{new_name}\"), then try again.",
+            "modbump can't create CurseForge {} instances yet. In CurseForge, create an empty {} {game_version} instance (name it \"{new_name}\"), then try again.",
             source.loader,
             source.loader
         );
@@ -281,11 +396,36 @@ pub fn plan_target(
     let instance = match &existing {
         Some(i) => i.clone(),
         None => {
-            let parent = source.dir.parent().context("instance has no parent folder")?;
-            Instance::planned(parent.join(folder_name(&new_name)), &new_name, game_version, source.loader)
+            let game_dir = match source.kind {
+                Kind::Prism => new_dir.join(source.game_dir.file_name().unwrap_or("minecraft".as_ref())),
+                _ => new_dir.clone(),
+            };
+            Instance {
+                kind: source.kind,
+                dir: new_dir,
+                game_dir,
+                name: new_name.clone(),
+                game_version: game_version.to_owned(),
+                loader: source.loader,
+                played: false,
+                meta: Meta::None,
+            }
         }
     };
     Ok(TargetPlan { existing, new_name, instance })
+}
+
+pub fn dir_name(dir: &Path) -> String {
+    dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// A folder name that's safe on every OS.
+pub fn folder_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// Path for display, with the home folder shortened to ~.
@@ -316,7 +456,10 @@ mod tests {
     use super::*;
 
     fn inst(name: &str, version: &str) -> Instance {
-        Instance::planned(PathBuf::from(name), name, version, Loader::Fabric)
+        let mut i = Instance::folder(&PathBuf::from("/nonexistent").join(name));
+        i.game_version = version.into();
+        i.loader = Loader::Fabric;
+        i
     }
 
     #[test]
@@ -326,14 +469,22 @@ mod tests {
     }
 
     #[test]
-    fn loader_names() {
-        assert_eq!(Loader::from_cf_name("fabric-0.20.1-26.3"), Loader::Fabric);
-        assert_eq!(Loader::from_cf_name("neoforge-21.4.1"), Loader::NeoForge);
-        assert_eq!(Loader::from_cf_name("forge-54.0.1"), Loader::Forge);
+    fn folder_names() {
+        assert_eq!(folder_name("a/b: c?"), "a_b_ c_");
     }
 
     #[test]
-    fn folder_names() {
-        assert_eq!(folder_name("a/b: c?"), "a_b_ c_");
+    fn version_order() {
+        assert!(version_key("26.4.1") > version_key("26.4"));
+        assert!(version_key("26.10") > version_key("26.9"));
+    }
+
+    #[test]
+    fn folder_targets() {
+        let src = inst("server", "26.3");
+        let plan = plan_target(&[], &src, "26.4.1", None).unwrap();
+        assert!(plan.will_create());
+        assert_eq!(plan.instance.dir, PathBuf::from("/nonexistent/server 26.4.1"));
+        assert_eq!(plan.instance.kind, Kind::Folder);
     }
 }

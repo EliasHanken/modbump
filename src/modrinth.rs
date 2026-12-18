@@ -16,6 +16,10 @@ pub struct Version {
     pub project_id: String,
     pub version_number: String,
     #[serde(default)]
+    pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub loaders: Vec<String>,
+    #[serde(default)]
     pub files: Vec<VersionFile>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
@@ -47,6 +51,8 @@ pub struct Dependency {
 pub struct Project {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 pub struct Client {

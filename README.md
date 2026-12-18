@@ -1,45 +1,53 @@
 # modbump
 
-**New Minecraft version out? Move your CurseForge instance to it in one click.**
+**New Minecraft version out? Move your modded instance to it in one click.**
 
-modbump takes one of your CurseForge instances, finds the newest version of every mod on
+modbump takes a modded Minecraft instance, finds the newest version of every mod on
 [Modrinth](https://modrinth.com) for the new Minecraft, and builds the upgraded instance for you,
-with your settings, keybinds, servers, worlds, resource packs, shaders and minimap data copied over.
-Your old instance is never touched.
+with your settings, keybinds, servers, worlds, resource packs, shaders and minimap data brought along.
+Your old instance is only read, never changed.
 
-![modbump checking a 26.3 instance before upgrading it to 26.4.1](docs/check.png)
+Works with **CurseForge**, **Prism Launcher** (and MultiMC), and **any plain folder**: the official
+launcher's `.minecraft`, a custom game directory, or a **server**.
+
+![modbump showing a 26.3 instance's mods, checked and ready to move to 26.4.1](docs/check.png)
 
 ## Why
 
 Every Minecraft update, the same chore: make a new instance, search for each mod again, find the
 right file for the new version, copy `options.txt` and `config/` over, move your worlds and maps…
-modbump does all of that and tells you which mods aren't updated yet.
+modbump does all of that, and tells you which mods aren't updated yet.
 
 ## What it does
 
-- **Finds your mods on Modrinth** by file fingerprint, so it works even if you renamed jars or
-  installed them by hand.
-- **Picks the newest version for the new Minecraft**, for your loader. If a mod only has a build for
-  the nearby version (e.g. `26.4` when you're moving to `26.4.1`), it uses that and marks it
-  *should work*. Hotfix releases rarely break mods.
-- **Adds required dependencies** that the new versions need.
-- **Keeps disabled mods disabled.**
+- **Finds your mods on Modrinth** by file fingerprint, so renamed or hand-installed jars work too.
+- **Picks the newest version for the new Minecraft** and your loader (Fabric, Quilt, Forge, NeoForge).
+  If a mod only has a build for the nearby version (`26.4` when you're moving to `26.4.1`), it
+  uses that and tells you. Hotfix releases rarely break mods.
+- **Adds required dependencies** the new versions need, and **keeps disabled mods disabled**.
 - **Checks every download** against Modrinth's checksum.
-- **Creates the new CurseForge instance** (Fabric), or fills an empty one you made yourself.
-- **Copies what you choose:**
+- **Creates the new instance for you**, or fills one you made:
+
+  | Where your instance lives | New instance |
+  |---|---|
+  | Prism Launcher / MultiMC | Created for every loader. Prism downloads Minecraft and the loader on first launch. |
+  | CurseForge | Created for Fabric. For Forge/NeoForge/Quilt, make an empty instance in CurseForge first; modbump fills it. |
+  | Any folder (`.minecraft`, server, …) | A new folder next to the old one, e.g. `my-server 26.4.1`. The version and loader are read from the mods. |
+
+- **Brings along what you choose:**
 
   | Option | What's copied |
   |---|---|
-  | Settings & configs | `options.txt`, `servers.dat`, `config/`, schematics, screenshots, everything else not listed below |
-  | Worlds | `saves/` (copied, so the old instance keeps them) |
-  | Resource packs & shaders | `resourcepacks/`, `shaderpacks/` |
-  | Minimap & world map data | Xaero's (`xaero/`, `XaeroWaypoints*`), JourneyMap, VoxelMap |
+  | Settings | `options.txt`, `servers.dat`, `config/`, `server.properties`, schematics, screenshots and everything else not listed here |
+  | Worlds | `saves/`, or `world*/` on a server (copied, so the old instance keeps them) |
+  | Packs & shaders | `resourcepacks/`, `shaderpacks/` |
+  | Map data | Xaero's (`xaero/`, `XaeroWaypoints*`), JourneyMap, VoxelMap |
 
-  Never copied: `mods/` (those come fresh from Modrinth), logs, crash reports and CurseForge's own
-  instance file.
+  Never copied: `mods/` (those come fresh from Modrinth), logs, crash reports, old server jars and
+  the launcher's own instance files.
 
-- **Shows you everything first.** Nothing is downloaded or copied until you've seen the plan and
-  pressed Upgrade.
+- **Shows you everything first.** Check looks things up; nothing is downloaded or copied until you
+  press Upgrade.
 
 ![After upgrading](docs/upgrade.png)
 
@@ -67,10 +75,14 @@ cargo install --git https://github.com/EliasHanken/modbump
 
 ## Using it
 
-1. Run modbump. It finds your CurseForge `Instances` folder on its own (or use **Change folder…**).
-2. Pick the instance you want to upgrade. The newest Minecraft release is filled in for you.
-3. Click **Check mods** to see which mods are ready.
-4. Click **Upgrade**, then restart CurseForge. The new instance is in your list.
+1. Open modbump. CurseForge and Prism instances show up on their own. For anything else, click
+   **Add folder** and pick the instance, `.minecraft` or server folder (or a folder full of them).
+2. Pick the instance. The newest Minecraft release is filled in; click it to choose another.
+3. **Check mods** lights up every mod: green is ready, gold uses a nearby build, red has no version
+   yet. Hover a slot for details.
+4. **Upgrade**, then restart your launcher. The new instance is in your list.
+
+![A server folder: version and loader detected from its mods](docs/folder.png)
 
 ### Command line
 
@@ -78,69 +90,78 @@ Running `modbump` with no arguments opens the window. For terminal people:
 
 ```console
 $ modbump list
-Survival 26.3                  26.3       Fabric    15 mods
+CurseForge
+  Survival 26.3                  Fabric 26.3            15 mods
+Prism Launcher
+  Skyblock 26.3                  Fabric 26.3            15 mods
 
 $ modbump upgrade "Survival 26.3" --dry-run
-From: Survival 26.3 (Fabric 26.3)
-To:   Survival 26.4.1 (Fabric 26.4.1), will be created
+From: Survival 26.3 (CurseForge, Fabric 26.3)
+To:   a new CurseForge instance "Survival 26.4.1" (modbump creates it) (Fabric 26.4.1)
 
 Mods:
-  ✓ Chat Heads → chat_heads-1.3.5-fabric-26.4.jar
   ✓ Distant Horizons (disabled) → DistantHorizons-3.4.1-26.4-fabric-neoforge.jar.disabled  (built for 26.4, should work)
   ✓ Fabric API → fabric-api-0.170.0+26.4.1.jar
   ✓ Iris Shaders → iris-fabric-1.12.5+mc26.4.1.jar
   ✓ Sodium → sodium-fabric-0.9.4+mc26.4.jar
-  ✓ Xaero's Minimap → xaerominimap-fabric-26.4-26.6.4.jar  (built for 26.4, should work)
   …
 Will copy from the old instance:
   settings  133 files, 465 KB
   worlds    39 files, 15 MB
   packs     54 files, 51 MB
   maps      1981 files, 133 MB
+
+$ modbump upgrade ~/servers/smp            # any folder, by path
+Detecting "smp" from its mods…
+From: smp (Folder, Fabric 26.3)
+To:   a new folder "smp 26.4.1" next to the old one (Fabric 26.4.1)
 ```
 
 ```
-modbump upgrade <INSTANCE> [--to <VERSION>] [--target <INSTANCE>] [--dry-run] [-y]
-                           [--no-settings] [--no-worlds] [--no-packs] [--no-maps]
+modbump upgrade <NAME or PATH> [--to <VERSION>] [--target <NAME or PATH>] [--dry-run] [-y]
+                               [--from-version <VERSION>] [--loader fabric|quilt|forge|neoforge]
+                               [--no-settings] [--no-worlds] [--no-packs] [--no-maps]
 ```
 
 | Flag | |
 |---|---|
 | `--to 26.4.1` | Minecraft version to move to (default: newest release) |
-| `--target "My Pack 26.4.1"` | Fill this existing instance instead of finding or creating one |
+| `--target <NAME or PATH>` | Fill this instance or folder instead of finding or creating one |
+| `--from-version`, `--loader` | For plain folders whose mods aren't on Modrinth |
 | `--dry-run` | Show the plan and stop |
 | `-y`, `--yes` | Don't ask for confirmation |
-| `--no-settings` / `--no-worlds` / `--no-packs` / `--no-maps` | Skip that part of the copy |
-| `--instances-dir <PATH>` | Use another Instances folder |
+| `--no-settings` / `--no-worlds` / `--no-packs` / `--no-maps` | Leave that part behind |
+| `--dir <PATH>` | Also look here (repeatable) |
 
 ## Good to know
 
-- **Loaders:** Fabric instances can be created from scratch. For **Forge, NeoForge and Quilt**,
-  create an empty instance for the new version in CurseForge first (takes 10 seconds). modbump
-  finds it and fills it.
 - **Mods not on Modrinth** (CurseForge-only or custom jars) are listed so you can move them yourself.
-- **CurseForge calls the mods "unmanaged"**, because they came from Modrinth. They work normally.
-  Next update, run modbump again.
-- **Existing files:** if the new instance has never been played, your old settings overwrite its
+- **CurseForge calls the mods "unmanaged"**, because they came from Modrinth. They work normally;
+  next update, run modbump again.
+- **Servers:** modbump moves mods, configs and the world. Put the new server jar in yourself
+  (e.g. the Fabric server launcher for the new version).
+- **Existing files:** if the new instance has never been played, your old settings replace its
   defaults. If you've already played it, modbump only adds what's missing and never overwrites.
 - **Worlds are upgraded by Minecraft** when you open them in the new version. Your originals stay
   in the old instance, so you always have a backup.
 
 ## How it works
 
-1. Hashes every jar in the old instance's `mods/` folder and asks Modrinth which projects they are
-   (`POST /v2/version_files`).
-2. Asks for the newest version of each project for your loader and the new Minecraft version
-   (`POST /v2/version_files/update`), falling back to the nearby version (`26.4` for `26.4.1`).
+1. Hashes every jar in `mods/` and asks Modrinth which projects they are (`POST /v2/version_files`).
+2. Asks for the newest version of each for your loader and the new Minecraft
+   (`POST /v2/version_files/update`), falling back to the nearby version.
 3. Resolves required dependencies, downloads, and checks sha1s.
-4. For a new Fabric instance, writes CurseForge's `minecraftinstance.json` using the loader profile
-   published by [Fabric Meta](https://meta.fabricmc.net), which is the same data CurseForge stores.
+4. Creates the instance in the launcher's own format: Prism's `instance.cfg` + `mmc-pack.json` (loader
+   versions from [Prism's metadata](https://meta.prismlauncher.org)), or CurseForge's
+   `minecraftinstance.json` (loader profile from [Fabric Meta](https://meta.fabricmc.net)).
 
 ## Contributing
 
-Issues and pull requests welcome, especially Forge/NeoForge instance creation, other launchers
-(Prism, Modrinth App, ATLauncher), and updating resource packs and shaders through Modrinth too.
+Issues and pull requests welcome, especially the Modrinth App and ATLauncher, Forge/NeoForge
+instance creation for CurseForge, and updating resource packs and shaders through Modrinth too.
 
 ## License
 
-MIT. Not affiliated with CurseForge, Overwolf, Modrinth or Mojang.
+MIT. Fonts: [Chakra Petch](https://github.com/m4rc1e/Chakra-Petch) and
+[IBM Plex Sans](https://github.com/IBM/plex), both under the SIL Open Font License (see
+`assets/fonts`). Not affiliated with CurseForge, Overwolf, Prism Launcher, Modrinth or Mojang.
