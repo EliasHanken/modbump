@@ -37,7 +37,8 @@ pub fn run(extra_dirs: Vec<PathBuf>) -> Result<()> {
 }
 
 enum Msg {
-    Latest(String),
+    /// Every Minecraft version, newest first, and whether it's a full release.
+    Versions(Vec<(String, bool)>),
     Detected(PathBuf, Result<(String, Loader), String>),
     /// Names and icons of an instance's mods, looked up on Modrinth when it's selected.
     Preview(PathBuf, Vec<(String, Option<String>)>),
@@ -79,8 +80,12 @@ struct App {
     /// The selected instance's mods (name, icon), shown before checking.
     local_mods: Vec<(String, Option<String>)>,
     version: String,
-    editing_version: bool,
+    /// Minecraft versions from Mojang, newest first (id, is a release).
+    versions: Vec<(String, bool)>,
+    version_filter: String,
     latest: Option<String>,
+    /// The picked version is older than the selected instance's.
+    older: bool,
     opts: Options,
     phase: Phase,
     status: String,
@@ -108,8 +113,10 @@ impl App {
             selected: None,
             local_mods: Vec::new(),
             version: String::new(),
-            editing_version: false,
+            versions: Vec::new(),
+            version_filter: String::new(),
             latest: None,
+            older: false,
             opts: Options::default(),
             phase: Phase::Idle,
             status: String::new(),
@@ -188,9 +195,9 @@ impl App {
     fn fetch_latest(&self) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let msg = match instance::latest_minecraft_release(&Client::new()) {
-                Ok(v) => Msg::Latest(v),
-                Err(e) => Msg::Log(format!("Couldn't reach Mojang to find the newest release: {e:#}")),
+            let msg = match instance::minecraft_versions(&Client::new()) {
+                Ok(v) => Msg::Versions(v),
+                Err(e) => Msg::Log(format!("Couldn't reach Mojang for the list of Minecraft versions: {e:#}")),
             };
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -254,6 +261,93 @@ impl App {
         }
     }
 
+    /// Going back to an older Minecraft leaves worlds behind by default; flip back when it's newer again.
+    fn sync_direction(&mut self) {
+        if self.phase.busy() {
+            return;
+        }
+        let older = self
+            .source()
+            .is_some_and(|s| s.is_detected() && instance::is_older(self.version.trim(), &s.game_version));
+        if older != self.older {
+            self.older = older;
+            self.opts.worlds = !older;
+        }
+    }
+
+    fn pick_version(&mut self, v: String) {
+        self.version = v;
+        self.reset();
+        self.sync_direction();
+    }
+
+    /// The list inside the version picker. Returns the version clicked, if any.
+    fn version_list(&mut self, ui: &mut Ui, from: &str) -> Option<String> {
+        let edit = egui::TextEdit::singleline(&mut self.version_filter)
+            .hint_text("Type a version")
+            .font(body(14.5))
+            .desired_width(f32::INFINITY)
+            .margin(Margin::symmetric(10, 7));
+        let r = ui.add(edit);
+        r.request_focus();
+        let q = self.version_filter.trim().to_owned();
+        let mut list: Vec<&(String, bool)> =
+            self.versions.iter().filter(|(v, release)| *release && v.starts_with(&q)).collect();
+        if list.is_empty() && !q.is_empty() {
+            // Snapshots and pre-releases only when asked for by name.
+            list = self.versions.iter().filter(|(v, _)| v.starts_with(&q)).take(40).collect();
+        }
+        let mut picked = None;
+        // Enter takes the first match, or (offline) whatever was typed.
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some((v, _)) = list.iter().find(|(v, _)| v != from) {
+                picked = Some(v.clone());
+            } else if self.versions.is_empty() && !q.is_empty() {
+                picked = Some(q.clone());
+            }
+        }
+        ui.add_space(6.0);
+        if self.versions.is_empty() {
+            ui.label(RichText::new("Couldn't load Mojang's version list. Type a version and press Enter.").font(body(13.0)).color(MUTED));
+            return picked;
+        }
+        if list.is_empty() {
+            ui.label(RichText::new(format!("No Minecraft version starts with \"{q}\".")).font(body(13.0)).color(MUTED));
+            return picked;
+        }
+        egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (v, release) in list {
+                let current = v == from;
+                let chosen = *v == self.version.trim();
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                let p = ui.painter();
+                if chosen {
+                    p.rect_filled(rect, CornerRadius::same(6), EMERALD.gamma_multiply(0.12));
+                } else if resp.hovered() && !current {
+                    p.rect_filled(rect, CornerRadius::same(6), SURFACE);
+                }
+                let color = if current { FAINT } else if chosen { EMERALD } else { TEXT };
+                p.text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, v, medium(14.5), color);
+                let (tag, tag_color) = if current {
+                    ("this instance", FAINT)
+                } else if Some(v) == self.latest.as_ref() {
+                    ("newest", EMERALD)
+                } else if !release {
+                    ("snapshot", LAPIS)
+                } else if instance::is_older(v, from) {
+                    ("older", GOLD)
+                } else {
+                    ("", FAINT)
+                };
+                p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, tag, body(12.5), tag_color);
+                if resp.clicked() && !current {
+                    picked = Some(v.clone());
+                }
+            }
+        });
+        picked
+    }
+
     fn source(&self) -> Option<&Instance> {
         self.selected.and_then(|i| self.instances.get(i)).map(|e| &e.inst)
     }
@@ -269,7 +363,6 @@ impl App {
         let opts = Options { dry_run: true, ..self.opts };
         self.phase = Phase::Checking;
         self.error = None;
-        self.editing_version = false;
         self.status = "Looking up your mods on Modrinth…".into();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -316,11 +409,14 @@ impl App {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            Msg::Latest(v) => {
+            Msg::Versions(list) => {
+                let latest = list.iter().find(|(_, release)| *release).map(|(v, _)| v.clone());
                 if self.version.is_empty() {
-                    self.version = v.clone();
+                    let wanted = self.shot.as_ref().and_then(|s| s.to.clone());
+                    self.version = wanted.or_else(|| latest.clone()).unwrap_or_default();
                 }
-                self.latest = Some(v);
+                self.latest = latest;
+                self.versions = list;
             }
             Msg::Detected(dir, result) => {
                 self.detecting.remove(&dir);
@@ -489,7 +585,7 @@ impl App {
             |ui| {
                 match &self.report {
                     Some(r) => {
-                        let animating = slot_grid_report(ui, &r.mods, &r.game_version, now - self.revealed_at);
+                        let animating = slot_grid_report(ui, &r.mods, &r.game_version, r.older, now - self.revealed_at);
                         if animating {
                             ui.ctx().request_repaint();
                         }
@@ -536,7 +632,8 @@ impl App {
                     ui.label(RichText::new(sub).font(body(13.0)).color(MUTED));
                 });
 
-                // Arrow
+                // Arrow: gold when going back to an older version.
+                let accent = if self.older { GOLD } else { EMERALD };
                 let (rect, _) = ui.allocate_exact_size(vec2(130.0, 70.0), Sense::hover());
                 let y = rect.top() + 46.0;
                 let (a, b) = (pos2(rect.left() + 18.0, y), pos2(rect.right() - 18.0, y));
@@ -545,39 +642,71 @@ impl App {
                 for i in 0..steps {
                     let t0 = i as f32 / steps as f32;
                     let t1 = (i + 1) as f32 / steps as f32;
-                    let c = FAINT.lerp_to_gamma(EMERALD, t1);
+                    let c = FAINT.lerp_to_gamma(accent, t1);
                     p.line_segment([a.lerp(b, t0), a.lerp(b, t1)], Stroke::new(2.0, c));
                 }
-                p.line_segment([b, b + vec2(-9.0, -7.0)], Stroke::new(2.0, EMERALD));
-                p.line_segment([b, b + vec2(-9.0, 7.0)], Stroke::new(2.0, EMERALD));
+                p.line_segment([b, b + vec2(-9.0, -7.0)], Stroke::new(2.0, accent));
+                p.line_segment([b, b + vec2(-9.0, 7.0)], Stroke::new(2.0, accent));
 
                 // To
                 ui.vertical(|ui| {
                     ui.label(RichText::new("To").font(body(12.5)).color(FAINT));
-                    if self.editing_version {
-                        let edit = egui::TextEdit::singleline(&mut self.version)
-                            .font(display(34.0))
-                            .desired_width(170.0)
-                            .margin(Margin::symmetric(8, 2));
-                        let r = ui.add_enabled(!busy, edit);
-                        if r.changed() {
-                            self.phase = Phase::Idle;
-                            self.report = None;
-                            self.plan = None;
-                        }
-                        if r.lost_focus() {
-                            self.editing_version = false;
-                        } else {
-                            r.request_focus();
-                        }
+                    let can_pick = !busy && self.phase != Phase::Done;
+                    let shown = if self.version.is_empty() { "…" } else { self.version.trim() };
+                    let r = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let label = ui.add(
+                                egui::Label::new(RichText::new(shown).font(display(44.0)).color(TEXT)).sense(Sense::click()),
+                            );
+                            let (cr, chevron) = ui.allocate_exact_size(vec2(18.0, 50.0), Sense::click());
+                            let r = label | chevron;
+                            if can_pick {
+                                let col = if r.hovered() { TEXT } else { FAINT };
+                                let c = cr.center() + vec2(0.0, 2.0);
+                                let s = Stroke::new(2.0, col);
+                                ui.painter().line_segment([c + vec2(-6.0, -3.0), c + vec2(0.0, 3.0)], s);
+                                ui.painter().line_segment([c + vec2(0.0, 3.0), c + vec2(6.0, -3.0)], s);
+                            }
+                            r
+                        })
+                        .inner;
+                    let r = if can_pick {
+                        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Pick another Minecraft version, newer or older")
                     } else {
-                        let shown = if self.version.is_empty() { "…" } else { self.version.as_str() };
-                        let r = ui
-                            .add(egui::Label::new(RichText::new(shown).font(display(44.0)).color(TEXT)).sense(Sense::click()))
-                            .on_hover_text("Click to pick another Minecraft version");
-                        if r.clicked() && !busy && self.phase != Phase::Done {
-                            self.editing_version = true;
-                        }
+                        r
+                    };
+                    let open_for_shot = self.shot.as_mut().is_some_and(|s| {
+                        let open = s.step == "picker" && !s.checked && !self.versions.is_empty();
+                        s.checked |= open;
+                        open
+                    });
+                    let open_cmd = if open_for_shot {
+                        Some(egui::SetOpenCommand::Bool(true))
+                    } else if r.clicked() && can_pick {
+                        self.version_filter.clear();
+                        Some(egui::SetOpenCommand::Toggle)
+                    } else {
+                        None
+                    };
+                    let popup_frame = Frame::new()
+                        .fill(SURFACE_HI)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .inner_margin(Margin::same(8));
+                    let from_v = source.game_version.clone();
+                    let picked = egui::Popup::from_response(&r)
+                        .open_memory(open_cmd)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .gap(4.0)
+                        .width(250.0)
+                        .frame(popup_frame)
+                        .show(|ui| self.version_list(ui, &from_v))
+                        .and_then(|r| r.inner);
+                    if let Some(v) = picked {
+                        egui::Popup::close_all(ui.ctx());
+                        self.pick_version(v);
                     }
                     let mut line = String::new();
                     if let Some(l) = &self.latest {
@@ -588,7 +717,8 @@ impl App {
                     match plan {
                         _ if self.phase == Phase::Done && self.done.is_some() => {
                             let t = self.done.as_ref().map(|t| t.name.clone()).unwrap_or_default();
-                            ui.label(RichText::new(format!("Upgraded into \"{t}\"")).font(body(13.0)).color(EMERALD));
+                            let verb = if self.older { "Downgraded" } else { "Upgraded" };
+                            ui.label(RichText::new(format!("{verb} into \"{t}\"")).font(body(13.0)).color(EMERALD));
                         }
                         Ok(p) => {
                             line.push_str(&capitalize(&p.describe()));
@@ -598,11 +728,19 @@ impl App {
                             ui.label(RichText::new(format!("{e:#}")).font(body(13.0)).color(REDSTONE));
                         }
                     }
-                    if let Some(l) = &self.latest {
-                        if *l != self.version.trim() && !self.editing_version {
+                    if self.older && self.phase != Phase::Done {
+                        ui.label(
+                            RichText::new(format!(
+                                "Older than {from}. Worlds stay behind unless you turn them on: a world opened in an older Minecraft can break."
+                            ))
+                            .font(body(13.0))
+                            .color(GOLD),
+                        );
+                    }
+                    if let Some(l) = self.latest.clone() {
+                        if l != self.version.trim() && !busy && self.phase != Phase::Done {
                             if ui.link(RichText::new(format!("Use the newest, {l}")).font(body(13.0))).clicked() {
-                                self.version = l.clone();
-                                self.reset();
+                                self.pick_version(l);
                             }
                         }
                     }
@@ -614,12 +752,17 @@ impl App {
             ui.painter().rect_filled(line, CornerRadius::ZERO, LINE);
             ui.add_space(14.0);
             let mut changed = false;
+            let worlds_hover = if self.older {
+                "Careful: a world opened in an older Minecraft can break. Your originals stay in the old instance either way."
+            } else {
+                "Copied, so the old instance keeps its worlds"
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Bring along").font(medium(13.5)).color(MUTED));
                 ui.add_space(6.0);
                 ui.add_enabled_ui(!busy && self.phase != Phase::Done, |ui| {
                     changed |= chip(ui, &mut self.opts.settings, "Settings", "Video settings, keybinds, servers and every mod's config");
-                    changed |= chip(ui, &mut self.opts.worlds, "Worlds", "Copied, so the old instance keeps its worlds");
+                    changed |= chip(ui, &mut self.opts.worlds, "Worlds", worlds_hover);
                     changed |= chip(ui, &mut self.opts.packs, "Packs & shaders", "Resource packs and shader packs");
                     changed |= chip(ui, &mut self.opts.maps, "Map data", "Xaero's, JourneyMap and VoxelMap waypoints and explored areas");
                 });
@@ -637,7 +780,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Choose what you want on a newer Minecraft. modbump finds new versions\nof its mods on Modrinth and brings your settings and worlds along.",
+                    "Choose what you want on another Minecraft version. modbump finds matching\nversions of its mods on Modrinth and brings your settings and worlds along.",
                 )
                 .font(body(14.5))
                 .color(MUTED),
@@ -701,7 +844,8 @@ impl App {
                     ui.spinner();
                 }
                 Phase::Checked => {
-                    if primary_button(ui, &format!("Upgrade to {version}"), true).clicked() {
+                    let verb = if self.older { "Downgrade" } else { "Upgrade" };
+                    if primary_button(ui, &format!("{verb} to {version}"), true).clicked() {
                         self.start_upgrade();
                     }
                     if secondary_button(ui, "Check again").clicked() {
@@ -709,7 +853,7 @@ impl App {
                     }
                 }
                 Phase::Upgrading => {
-                    primary_button(ui, "Upgrading…", false);
+                    primary_button(ui, if self.older { "Downgrading…" } else { "Upgrading…" }, false);
                 }
                 Phase::Done => {
                     if let Some(t) = self.done.clone() {
@@ -723,7 +867,7 @@ impl App {
     }
 
     fn take_screenshot_if_ready(&mut self, ctx: &egui::Context) {
-        let wants_check = self.shot.as_ref().is_some_and(|s| s.step != "select" && !s.checked);
+        let wants_check = self.shot.as_ref().is_some_and(|s| !matches!(s.step.as_str(), "select" | "picker") && !s.checked);
         if wants_check && self.latest.is_some() && self.source().is_some_and(|s| s.is_detected()) {
             if let Some(s) = &mut self.shot {
                 s.checked = true;
@@ -733,6 +877,7 @@ impl App {
         let Some(shot) = &mut self.shot else { return };
         let ready = match shot.step.as_str() {
             "select" => self.latest.is_some() && self.detecting.is_empty(),
+            "picker" => shot.checked,
             "check" => self.phase == Phase::Checked,
             _ => self.phase == Phase::Done,
         };
@@ -760,6 +905,7 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
         }
+        self.sync_direction();
         egui::Panel::left("sidebar")
             .resizable(false)
             .exact_size(268.0)
@@ -949,7 +1095,7 @@ fn slot_grid_local(ui: &mut Ui, names: &[(String, Option<String>)], checking: bo
 
 /// After checking: each slot shows the mod's icon and lights up in its ore colour, one after
 /// another. Returns true while the reveal is still running.
-fn slot_grid_report(ui: &mut Ui, mods: &[ModOutcome], mc: &str, since: f64) -> bool {
+fn slot_grid_report(ui: &mut Ui, mods: &[ModOutcome], mc: &str, older: bool, since: f64) -> bool {
     let rects = slot_rects(ui, mods.len());
     let mut animating = false;
     for (i, (rect, m)) in rects.iter().zip(mods).enumerate() {
@@ -988,7 +1134,7 @@ fn slot_grid_report(ui: &mut Ui, mods: &[ModOutcome], mc: &str, since: f64) -> b
         resp.on_hover_ui(|ui| {
             ui.set_max_width(300.0);
             ui.label(RichText::new(&m.name).font(strong(14.0)).color(TEXT));
-            ui.label(RichText::new(status_sentence(m, mc)).font(body(13.0)).color(color));
+            ui.label(RichText::new(status_sentence(m, mc, older)).font(body(13.0)).color(color));
             if let Some(f) = &m.new_file {
                 ui.label(RichText::new(format!("New: {f}")).font(body(12.0)).color(FAINT));
             }
@@ -1000,13 +1146,14 @@ fn slot_grid_report(ui: &mut Ui, mods: &[ModOutcome], mc: &str, since: f64) -> b
     animating
 }
 
-fn status_sentence(m: &ModOutcome, mc: &str) -> String {
+fn status_sentence(m: &ModOutcome, mc: &str, older: bool) -> String {
     let off = if m.disabled { " Stays turned off, like before." } else { "" };
     match &m.status {
         ModStatus::Updated => format!("Ready, built for {mc}.{off}"),
         ModStatus::UpdatedNearby(v) => format!("Uses the {v} build. Hotfix releases rarely break mods.{off}"),
         ModStatus::AddedDependency => "Added because another mod needs it.".into(),
         ModStatus::AlreadyThere => "Already in the new instance.".into(),
+        ModStatus::NotUpdatedYet if older => format!("No build for {mc} on Modrinth.{off}"),
         ModStatus::NotUpdatedYet => format!("No build for {mc} yet. Check back later.{off}"),
         ModStatus::NotOnModrinth => "Not on Modrinth. Move it yourself if it still works.".into(),
         ModStatus::Failed(e) => format!("Download failed: {e}"),
@@ -1052,7 +1199,7 @@ fn attention_list(ui: &mut Ui, r: &Report) {
             let (dot, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.0, color);
             ui.label(RichText::new(&m.name).font(medium(13.5)).color(TEXT));
-            ui.label(RichText::new(status_sentence(m, &r.game_version)).font(body(13.0)).color(MUTED));
+            ui.label(RichText::new(status_sentence(m, &r.game_version, r.older)).font(body(13.0)).color(MUTED));
         });
     }
 }
@@ -1156,10 +1303,11 @@ fn open_folder(path: &Path) {
 }
 
 /// Automatic screenshots for the README (built with --features screenshot):
-/// MODBUMP_SCREENSHOT=out.png MODBUMP_SELECT="name" MODBUMP_STEP=select|check|upgrade
+/// MODBUMP_SCREENSHOT=out.png MODBUMP_SELECT="name" MODBUMP_STEP=select|picker|check|upgrade [MODBUMP_TO=26.1]
 struct Shot {
     path: PathBuf,
     select: String,
+    to: Option<String>,
     step: String,
     frames: u32,
     checked: bool,
@@ -1173,6 +1321,7 @@ impl Shot {
         Some(Self {
             path: std::env::var_os("MODBUMP_SCREENSHOT")?.into(),
             select: std::env::var("MODBUMP_SELECT").unwrap_or_default(),
+            to: std::env::var("MODBUMP_TO").ok(),
             step: std::env::var("MODBUMP_STEP").unwrap_or_else(|_| "check".into()),
             frames: 0,
             checked: false,

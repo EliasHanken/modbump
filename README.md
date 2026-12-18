@@ -1,6 +1,6 @@
 # modbump
 
-**New Minecraft version out? Move your modded instance to it in one click.**
+**New Minecraft version out? Move your modded instance to it in one click. Or back to an older one.**
 
 modbump takes a modded Minecraft instance, finds the newest version of every mod on
 [Modrinth](https://modrinth.com) for the new Minecraft, and builds the upgraded instance for you,
@@ -46,6 +46,9 @@ modbump does all of that, and tells you which mods aren't updated yet.
   Never copied: `mods/` (those come fresh from Modrinth), logs, crash reports, old server jars and
   the launcher's own instance files.
 
+- **Goes backwards too.** Pick any release, say 26.1 for a server that hasn't updated yet, and you get
+  each mod's newest build for that version. Worlds stay behind by default when you go back, since
+  Minecraft can break a world opened in an older version (turn them on if you have a backup).
 - **Shows you everything first.** Check looks things up; nothing is downloaded or copied until you
   press Upgrade.
 
@@ -77,7 +80,8 @@ cargo install --git https://github.com/EliasHanken/modbump
 
 1. Open modbump. CurseForge and Prism instances show up on their own. For anything else, click
    **Add folder** and pick the instance, `.minecraft` or server folder (or a folder full of them).
-2. Pick the instance. The newest Minecraft release is filled in; click it to choose another.
+2. Pick the instance. The newest Minecraft release is filled in; click it to pick any version,
+   older ones included (type a snapshot's name to find it).
 3. **Check mods** lights up every mod: green is ready, gold uses a nearby build, red has no version
    yet. Hover a slot for details.
 4. **Upgrade**, then restart your launcher. The new instance is in your list.
@@ -120,17 +124,18 @@ To:   a new folder "smp 26.4.1" next to the old one (Fabric 26.4.1)
 ```
 modbump upgrade <NAME or PATH> [--to <VERSION>] [--target <NAME or PATH>] [--dry-run] [-y]
                                [--from-version <VERSION>] [--loader fabric|quilt|forge|neoforge]
-                               [--no-settings] [--no-worlds] [--no-packs] [--no-maps]
+                               [--no-settings] [--no-worlds] [--no-packs] [--no-maps] [--worlds]
 ```
 
 | Flag | |
 |---|---|
-| `--to 26.4.1` | Minecraft version to move to (default: newest release) |
+| `--to 26.4.1` | Minecraft version to move to (default: newest release). Older versions work too. |
 | `--target <NAME or PATH>` | Fill this instance or folder instead of finding or creating one |
 | `--from-version`, `--loader` | For plain folders whose mods aren't on Modrinth |
 | `--dry-run` | Show the plan and stop |
 | `-y`, `--yes` | Don't ask for confirmation |
 | `--no-settings` / `--no-worlds` / `--no-packs` / `--no-maps` | Leave that part behind |
+| `--worlds` | Copy worlds even when going back to an older version |
 | `--dir <PATH>` | Also look here (repeatable) |
 
 ## Good to know

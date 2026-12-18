@@ -279,13 +279,35 @@ pub fn upgraded_name(source: &Instance, target_version: &str) -> String {
     }
 }
 
+const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
 /// Newest release of Minecraft, from Mojang's version manifest.
 pub fn latest_minecraft_release(client: &Client) -> Result<String> {
-    let manifest = client.get_json("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")?;
+    let manifest = client.get_json(MANIFEST)?;
     manifest["latest"]["release"]
         .as_str()
         .map(str::to_owned)
         .context("Mojang's version list has no latest release")
+}
+
+/// Every Minecraft version Mojang lists, newest first, with whether it's a full release.
+pub fn minecraft_versions(client: &Client) -> Result<Vec<(String, bool)>> {
+    let manifest = client.get_json(MANIFEST)?;
+    let list: Vec<(String, bool)> = manifest["versions"]
+        .as_array()
+        .context("Mojang's version list is empty")?
+        .iter()
+        .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v["type"] == "release")))
+        .collect();
+    if list.is_empty() {
+        bail!("Mojang's version list is empty");
+    }
+    Ok(list)
+}
+
+/// Whether moving from `from` to `to` goes back to an older Minecraft.
+pub fn is_older(to: &str, from: &str) -> bool {
+    !to.is_empty() && !from.is_empty() && version_key(to) < version_key(from)
 }
 
 /// Where an upgrade will go: an existing instance, or a new one modbump will create.
@@ -342,7 +364,7 @@ pub fn plan_target(
         bail!("modbump doesn't know which Minecraft version \"{}\" is for yet", source.name);
     }
     if game_version.is_empty() {
-        bail!("pick a Minecraft version to upgrade to");
+        bail!("pick a Minecraft version to move to");
     }
     let new_name = upgraded_name(source, game_version);
     let parent = source.dir.parent().context("instance has no parent folder")?;
@@ -383,7 +405,7 @@ pub fn plan_target(
     });
     if let Some(e) = &existing {
         if e.dir == source.dir {
-            bail!("can't upgrade an instance into itself");
+            bail!("can't move an instance into itself");
         }
     }
     if existing.is_none() && source.kind == Kind::CurseForge && !curseforge::can_create(source.loader) {
@@ -477,6 +499,10 @@ mod tests {
     fn version_order() {
         assert!(version_key("26.4.1") > version_key("26.4"));
         assert!(version_key("26.10") > version_key("26.9"));
+        assert!(is_older("26.1", "26.3"));
+        assert!(is_older("1.21.1", "26.3"));
+        assert!(!is_older("26.4.1", "26.3"));
+        assert!(!is_older("26.3", "26.3"));
     }
 
     #[test]

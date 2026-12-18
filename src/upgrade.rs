@@ -70,6 +70,8 @@ pub struct CopyOutcome {
 pub struct Report {
     /// The Minecraft version mods were picked for.
     pub game_version: String,
+    /// Going back to an older Minecraft than the source instance.
+    pub older: bool,
     pub mods: Vec<ModOutcome>,
     pub copied: Vec<CopyOutcome>,
 }
@@ -115,7 +117,11 @@ pub fn upgrade(
     let mc = target.game_version.clone();
     let loader = source.loader.modrinth();
     let nearby = nearby_version(&mc);
-    let mut report = Report { game_version: mc.clone(), ..Default::default() };
+    let mut report = Report {
+        game_version: mc.clone(),
+        older: crate::instance::is_older(&mc, &source.game_version),
+        ..Default::default()
+    };
 
     log("Scanning mods…");
     let old_mods = scan_mods(&source.mods_dir())?;

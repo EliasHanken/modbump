@@ -37,11 +37,11 @@ enum Command {
     Gui,
     /// List the instances modbump can find
     List,
-    /// Upgrade an instance to a newer Minecraft version
+    /// Move an instance to another Minecraft version (newer, or older)
     Upgrade {
         /// Instance name (e.g. "Survival 26.3") or a path to any instance / .minecraft / server folder
         instance: String,
-        /// Minecraft version to move to (default: newest release)
+        /// Minecraft version to move to (default: newest release). Older versions work too.
         #[arg(long)]
         to: Option<String>,
         /// Fill this existing instance or folder instead of finding or creating one (name or path)
@@ -65,6 +65,9 @@ enum Command {
         /// Don't copy worlds (saves/, or world/ on servers)
         #[arg(long)]
         no_worlds: bool,
+        /// Copy worlds even when going back to an older Minecraft (it can damage them)
+        #[arg(long, conflicts_with = "no_worlds")]
+        worlds: bool,
         /// Don't copy resource packs and shader packs
         #[arg(long)]
         no_packs: bool,
@@ -138,6 +141,7 @@ fn run() -> Result<()> {
             yes,
             no_settings,
             no_worlds,
+            worlds,
             no_packs,
             no_maps,
         } => {
@@ -155,12 +159,22 @@ fn run() -> Result<()> {
                     .context("pass --from-version and --loader to say what it is")?;
             }
             let mc = match to {
-                Some(v) => v,
+                Some(v) => {
+                    check_version_exists(&client, &v)?;
+                    v
+                }
                 None => instance::latest_minecraft_release(&client)?,
             };
+            let older = instance::is_older(&mc, &source.game_version);
+            if older && !worlds && !no_worlds {
+                println!(
+                    "Minecraft {mc} is older than {}, so worlds stay behind: opening a world in an older version can break it. Pass --worlds to copy them anyway.\n",
+                    source.game_version
+                );
+            }
             let opts = Options {
                 settings: !no_settings,
-                worlds: !no_worlds,
+                worlds: !no_worlds && (!older || worlds),
                 packs: !no_packs,
                 maps: !no_maps,
                 dry_run: true,
@@ -206,6 +220,25 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Catch typos in --to: the version must be one Mojang lists. If Mojang can't be reached, carry on.
+fn check_version_exists(client: &Client, version: &str) -> Result<()> {
+    match instance::minecraft_versions(client) {
+        Ok(all) if !all.iter().any(|(v, _)| v == version) => {
+            let near: Vec<&str> = all
+                .iter()
+                .filter(|(v, release)| *release && v.starts_with(version.split('.').next().unwrap_or("")))
+                .map(|(v, _)| v.as_str())
+                .take(5)
+                .collect();
+            if near.is_empty() {
+                bail!("Minecraft {version} doesn't exist (not in Mojang's version list)");
+            }
+            bail!("Minecraft {version} doesn't exist (not in Mojang's version list). Did you mean one of: {}?", near.join(", "))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// An instance by name, or any folder by path (also loading its neighbours, so targets can be found).
@@ -273,7 +306,7 @@ fn print_report(r: &Report, preview: bool) {
             ModStatus::UpdatedNearby(v) => format!("  ✓ {}{off} → {new}  (built for {v}, should work)", m.name),
             ModStatus::AddedDependency => format!("  + {} → {new}  (needed by another mod)", m.name),
             ModStatus::AlreadyThere => format!("  = {}  (already in the new instance)", m.name),
-            ModStatus::NotUpdatedYet => format!("  ✗ {}{off}: no version for the new Minecraft yet", m.name),
+            ModStatus::NotUpdatedYet => format!("  ✗ {}{off}: no version for Minecraft {} on Modrinth", m.name, r.game_version),
             ModStatus::NotOnModrinth => format!("  ? {}{off}: not on Modrinth, copy it over yourself if it still works", m.name),
             ModStatus::Failed(e) => format!("  ! {}: failed: {e}", m.name),
         };
